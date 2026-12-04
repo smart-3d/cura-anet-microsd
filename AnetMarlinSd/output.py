@@ -3,7 +3,7 @@
 from html import escape
 from io import StringIO
 from threading import Event, Thread
-from time import sleep
+from time import monotonic, sleep
 
 from PyQt6.QtWidgets import QInputDialog, QMessageBox
 from serial import Serial
@@ -16,13 +16,15 @@ from UM.Message import Message
 from UM.OutputDevice.OutputDevice import OutputDevice
 from UM.OutputDevice.OutputDevicePlugin import OutputDevicePlugin
 
-from .marlin import MarlinConnection, MarlinError, prepare_gcode
+from .marlin import MarlinConnection, MarlinError, prepare_gcode, preheat_targets
 
 
 TITLE = "Anet E12 · microSD"
 PRINTER_DEFINITION = "anet3d_e12"
 PRINTER_USB_ID = (0x1A86, 0x7523)
 BAUD_RATE = 115200
+HEATERS_UNKNOWN = ("Не удалось подтвердить, что нагрев выключен. "
+                   "Выключите нагрев в меню принтера (Cooldown).")
 
 
 class SdOutputDevice(OutputDevice):
@@ -93,6 +95,7 @@ class AnetMarlinSdPlugin(OutputDevicePlugin):
         if start_print:
             question = ("Убедитесь, что принтер свободен, стол подготовлен и рядом никого "
                         "нет в зоне движения. Открытие USB-порта может перезапустить контроллер. "
+                        "Нагрев стола и сопла начнётся сразу, пока файл записывается. "
                         "Начать печать сразу после проверки записи на microSD?")
             approve = "Записать и запустить"
         else:
@@ -121,6 +124,8 @@ class AnetMarlinSdPlugin(OutputDevicePlugin):
                 "Запись G-code на microSD принтера…", title=TITLE, progress=0,
                 lifetime=0, dismissable=False, use_inactivity_timer=False,
             )
+            self._progress.addAction("cancel", "Отменить", "", "Остановить запись и выключить нагрев")
+            self._progress.actionTriggered.connect(self._on_progress_action)
             self._progress.show()
             Thread(
                 target=self._transfer, args=(device, port, job_name, commands, start_print),
@@ -165,7 +170,14 @@ class AnetMarlinSdPlugin(OutputDevicePlugin):
         port, approved = QInputDialog.getItem(None, TITLE, "USB-порт вашего Anet E12", ports, editable=False)
         return port if approved else None
 
+    def _on_progress_action(self, message, action):
+        if action == "cancel" and not self._cancel.is_set():
+            self._cancel.set()
+            message.setText("Отмена…")
+
     def _transfer(self, device, port, job_name, commands, start_print):
+        targets = preheat_targets(commands) if start_print else None
+        heaters = None  # "on" once a heater command may have reached the printer.
         try:
             # Open only on explicit action. Deassert modem lines before opening
             # to minimize resets on macOS and Arduino-style boards.
@@ -182,38 +194,54 @@ class AnetMarlinSdPlugin(OutputDevicePlugin):
                 except TimeoutError:
                     serial_port.reset_input_buffer()
                     connection.identify_idle_printer()
-                filename, size = connection.upload(
-                    commands, job_name,
-                    lambda percent: self._app.callLater(self._update_progress, device, percent),
-                    self._cancel.is_set,
-                )
-                started = start_print and not self._cancel.is_set()
-                if started:
-                    connection.start_file(filename, size, self._cancel.is_set)
-            self._app.callLater(self._finish, device, (filename, size, started), None)
+                try:
+                    if targets and not self._cancel.is_set():
+                        heaters = "on"
+                        connection.preheat(*targets)
+                    began = monotonic()
+                    filename, size = connection.upload(
+                        commands, job_name,
+                        lambda percent: self._app.callLater(self._update_progress, device, percent),
+                        self._cancel.is_set,
+                    )
+                    elapsed = monotonic() - began
+                    started = start_print and not self._cancel.is_set()
+                    if started:
+                        connection.start_file(filename, size, self._cancel.is_set)
+                finally:
+                    # Never cool down once M24 went out: the print may be running.
+                    if heaters and not connection.start_sent:
+                        heaters = "off" if connection.cool_down() else "unknown"
+            result = (filename, size, started, connection.sent_bytes, elapsed)
+            self._app.callLater(self._finish, device, result, None, heaters)
         except Exception as error:
-            self._app.callLater(self._finish, device, None, error)
+            self._app.callLater(self._finish, device, None, error, heaters)
 
     def _update_progress(self, device, percent):
         if self._progress is not None:
             self._progress.setProgress(percent)
             device.writeProgress.emit(device, percent)
 
-    def _finish(self, device, result, error):
+    def _finish(self, device, result, error, heaters=None):
         self._busy = False
         if self._progress is not None:
             self._progress.hide()
             self._progress = None
         device.writeFinished.emit(device)
+        heating = {"off": "\nНагрев выключен.", "unknown": "\n" + HEATERS_UNKNOWN}.get(heaters, "")
         if error is not None:
             Logger.log("w", "Anet microSD: %s", str(error))
             device.writeError.emit(device)
-            self._notice(str(error), Message.MessageType.ERROR)
+            self._notice(str(error) + heating, Message.MessageType.ERROR)
         else:
-            filename, size, started = result
+            filename, size, started, sent, elapsed = result
             detail = "Принтер принял команду запуска с карты." if started else "Файл доступен в меню печати принтера."
+            speed = f"{sent / 1024:.0f} КиБ по USB за {elapsed:.0f} с"
+            if sent < size:
+                speed += f", сжатие до {sent / size:.0%}"
             device.writeSuccess.emit(device)
-            self._notice(f"{filename} записан и проверен ({size} байт).\n{detail}", Message.MessageType.POSITIVE)
+            kind = Message.MessageType.WARNING if heaters == "unknown" else Message.MessageType.POSITIVE
+            self._notice(f"{filename} записан и проверен ({size} байт, {speed}).\n{detail}{heating}", kind)
 
     @staticmethod
     def _notice(message, kind):

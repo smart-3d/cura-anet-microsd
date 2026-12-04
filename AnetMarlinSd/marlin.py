@@ -8,6 +8,8 @@ from secrets import token_hex
 from struct import pack
 from time import monotonic
 
+from . import heatshrink
+
 MAX_COMMAND_BYTES = 95  # This Anet build has MAX_CMD_SIZE=96 including NUL.
 ACK = re.compile(r"^ok(?:\s|$)", re.IGNORECASE)
 ERROR = re.compile(
@@ -18,6 +20,10 @@ ERROR = re.compile(
 SD_ENTRY = re.compile(r"^([A-Z0-9_~!#$%&'()@^{}-]{1,8}\.[A-Z0-9]{1,3})\s+(\d+)(?:\s|$)", re.IGNORECASE)
 COMMAND = re.compile(rb"^(?:[GMT]\d+(?:\.\d+)?)(?![\d.])", re.IGNORECASE)
 RESERVED = re.compile(rb"^M28(?!\d)|M110|M29(?!\d)")
+MOVE = re.compile(rb"^G[0-3](?![\d.])")
+HEATER = re.compile(rb"^M(104|109|140|190)(?![\d.])")
+HEATER_TARGET = re.compile(r"\b([TB])\d*:\s*-?[\d.]+\s*/\s*(-?[\d.]+)")
+NOZZLE_STANDBY = 170  # °C: warm enough to save most heating time, too cool for PLA to ooze.
 
 
 class MarlinError(RuntimeError):
@@ -50,6 +56,32 @@ def prepare_gcode(gcode):
     return tuple(commands)
 
 
+def preheat_targets(commands):
+    """Return (nozzle, bed) from the start block before the first move, or None."""
+    nozzle = bed = None
+    for command in commands:
+        upper = command.upper()
+        if MOVE.match(upper):
+            break
+        match = HEATER.match(upper)
+        if not match:
+            continue
+        params = {token[:1]: token[1:] for token in upper.split()[1:]}
+        if params.get(b"T", b"0") not in (b"0", b""):
+            continue
+        try:
+            value = float(params.get(b"S") or params.get(b"R") or b"0")
+        except ValueError:
+            continue
+        if value <= 0:
+            continue
+        if match[1] in (b"104", b"109"):
+            nozzle = nozzle or min(value, NOZZLE_STANDBY)
+        else:
+            bed = bed or value
+    return (nozzle, bed) if nozzle or bed else None
+
+
 def numbered(index, command):
     body = f"N{index} ".encode("ascii") + command
     frame = body + b"*" + str(reduce(xor, body, 0)).encode("ascii")
@@ -74,6 +106,7 @@ def unique_name(job_name, used_names):
 BINARY_CAPABILITY = "cap:binary_file_transfer:1"
 BINARY_SYNC = re.compile(r"^ss(\d+),(\d+),0\.1\.\d+$")
 BINARY_ACK = re.compile(r"^(ok|rs|fe)(\d+)$")
+HEATSHRINK = re.compile(r":compression:heatshrink,(\d+),(\d+)$")
 
 
 def fletcher16(data):
@@ -156,10 +189,10 @@ class BinaryTransfer:
                     while True:
                         line = self._readline(deadline)
                         if line.startswith(response):
-                            break
+                            return line
                         if line.startswith(("PFT:", "PTF:")) and not cleanup:
                             raise MarlinError(f"Marlin отклонил двоичную запись: {line}.")
-                return
+                return None
         raise MarlinError("Marlin не принял двоичный пакет после трёх попыток.")
 
 
@@ -167,6 +200,8 @@ class MarlinConnection:
     def __init__(self, stream):
         self._stream = stream
         self._binary_supported = False
+        self.start_sent = False
+        self.sent_bytes = 0
 
     def request(self, command, timeout=8):
         wire = command + b"\n"
@@ -187,6 +222,8 @@ class MarlinConnection:
             if ERROR.search(line):
                 raise MarlinError(line)
             if ACK.match(line):
+                if line[2:].strip():  # M105 reports temperatures on its ok line.
+                    replies.append(line[2:].strip())
                 return replies
             if line:
                 replies.append(line)
@@ -203,6 +240,24 @@ class MarlinConnection:
         self._binary_supported = any(line.strip().lower() == BINARY_CAPABILITY for line in information)
         return information
 
+    def preheat(self, nozzle, bed):
+        """Set heater targets without waiting. The job's start G-code waits for them."""
+        if bed:
+            self.request(f"M140 S{bed:g}".encode("ascii"))
+        if nozzle:
+            self.request(f"M104 S{nozzle:g}".encode("ascii"))
+
+    def cool_down(self):
+        """Turn both heaters off. True only when M105 reports zero targets."""
+        try:
+            self._stream.reset_input_buffer()
+            self.request(b"M104 S0", timeout=3)
+            self.request(b"M140 S0", timeout=3)
+            targets = HEATER_TARGET.findall(" ".join(self.request(b"M105", timeout=3)))
+        except (MarlinError, OSError):
+            return False
+        return {"T", "B"} <= {name for name, _ in targets} and all(float(value) == 0 for _, value in targets)
+
     def list_files(self):
         lines = self.request(b"M20", timeout=30)
         if not {"Begin file list", "End file list"}.issubset(lines):
@@ -217,6 +272,7 @@ class MarlinConnection:
             self._upload_binary(filename, commands, report_progress, cancelled)
         else:
             self._upload_text(filename, commands, report_progress, cancelled)
+            self.sent_bytes = expected_size
         size_on_card = self.list_files().get(filename)
         if size_on_card != expected_size:
             raise MarlinError(f"Размер {filename} на microSD не совпал ({size_on_card} вместо {expected_size} байт). Не запускайте этот файл.")
@@ -273,11 +329,24 @@ class MarlinConnection:
                 raise MarlinError("Marlin не подтвердил переход в двоичный режим.")
             entered = True
             transfer.synchronize()
-            transfer.packet(1, 0, response="PFT:version:0.1.")
-            target = b"\0\0/" + filename.encode("ascii") + b"\0"
+            version = transfer.packet(1, 0, response="PFT:version:0.1.")
+            data = b"\r\n".join(commands) + b"\r\n"
+            compression = HEATSHRINK.search(version)
+            if compression:
+                window_bits, lookahead_bits = int(compression[1]), int(compression[2])
+                try:
+                    packed = heatshrink.encode(data, window_bits, lookahead_bits)
+                except ValueError:
+                    packed = data
+                # The printer stores what it decodes, so check the stream before sending it.
+                if len(packed) < len(data) and heatshrink.decode(packed, window_bits, lookahead_bits) == data:
+                    data = packed
+                else:
+                    compression = None
+            target = (b"\0\1/" if compression else b"\0\0/") + filename.encode("ascii") + b"\0"
             transfer.packet(1, 1, target, response="PFT:success")
             owns_file = True
-            data = b"\r\n".join(commands) + b"\r\n"
+            self.sent_bytes = len(data)
             last_percent = 0
             for offset in range(0, len(data), transfer.block_size):
                 if cancelled():
@@ -311,6 +380,7 @@ class MarlinConnection:
         if cancelled():
             raise MarlinError(f"Файл {filename} сохранён. Запуск отменён.")
         # An ambiguous M24 response is never retried. The printer may have started.
+        self.start_sent = True
         try:
             self.request(b"M24")
         except (MarlinError, OSError) as error:

@@ -1,11 +1,11 @@
 {
   "name": "Anet E12 microSD",
   "author": "Local",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "api": 8,
   "supported_sdk_versions": [
     8,
     9
   ],
-  "description": "Copy the current Cura print to the Anet E12 onboard microSD over USB, with optional SD print start."
+  "description": "Copy the current Cura print to the Anet E12 onboard microSD over USB with heatshrink compression, optional SD print start and preheating during the upload."
 }
