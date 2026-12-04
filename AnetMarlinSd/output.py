@@ -25,6 +25,8 @@ PRINTER_USB_ID = (0x1A86, 0x7523)
 BAUD_RATE = 115200
 HEATERS_UNKNOWN = ("Не удалось подтвердить, что нагрев выключен. "
                    "Выключите нагрев в меню принтера (Cooldown).")
+HEATERS_LEFT_ON = ("Нагрев оставлен включённым, потому что печать могла начаться. "
+                   "Если она не началась, выключите нагрев в меню принтера (Cooldown).")
 
 
 class SdOutputDevice(OutputDevice):
@@ -53,16 +55,25 @@ class AnetMarlinSdPlugin(OutputDevicePlugin):
         self._busy = False
         self._cancel = Event()
         self._progress = None
+        self._worker = None
 
     def start(self):
         self._cancel.clear()
         self._app.globalContainerStackChanged.connect(self._sync_devices)
+        self._app.applicationShuttingDown.connect(self._wait_for_transfer)
         self._sync_devices()
 
     def stop(self):
-        self._cancel.set()
         self._app.globalContainerStackChanged.disconnect(self._sync_devices)
+        self._app.applicationShuttingDown.disconnect(self._wait_for_transfer)
+        self._wait_for_transfer()
         self._unregister_devices()
+
+    def _wait_for_transfer(self):
+        # The worker is a daemon thread. Let it cancel and switch the heaters off before Cura exits.
+        self._cancel.set()
+        if self._worker is not None and self._worker.is_alive():
+            self._worker.join(timeout=30)
 
     def _sync_devices(self):
         stack = self._app.getGlobalContainerStack()
@@ -95,7 +106,7 @@ class AnetMarlinSdPlugin(OutputDevicePlugin):
         if start_print:
             question = ("Убедитесь, что принтер свободен, стол подготовлен и рядом никого "
                         "нет в зоне движения. Открытие USB-порта может перезапустить контроллер. "
-                        "Нагрев стола и сопла начнётся сразу, пока файл записывается. "
+                        "Нагрев по температурам из начального G-code включится сразу, пока файл записывается. "
                         "Начать печать сразу после проверки записи на microSD?")
             approve = "Записать и запустить"
         else:
@@ -127,10 +138,11 @@ class AnetMarlinSdPlugin(OutputDevicePlugin):
             self._progress.addAction("cancel", "Отменить", "", "Остановить запись и выключить нагрев")
             self._progress.actionTriggered.connect(self._on_progress_action)
             self._progress.show()
-            Thread(
+            self._worker = Thread(
                 target=self._transfer, args=(device, port, job_name, commands, start_print),
                 name="AnetMarlinSd", daemon=True,
-            ).start()
+            )
+            self._worker.start()
         except Exception as error:
             self._finish(device, None, error)
 
@@ -230,6 +242,8 @@ class AnetMarlinSdPlugin(OutputDevicePlugin):
         device.writeFinished.emit(device)
         heating = {"off": "\nНагрев выключен.", "unknown": "\n" + HEATERS_UNKNOWN}.get(heaters, "")
         if error is not None:
+            if heaters == "on":
+                heating = "\n" + HEATERS_LEFT_ON
             Logger.log("w", "Anet microSD: %s", str(error))
             device.writeError.emit(device)
             self._notice(str(error) + heating, Message.MessageType.ERROR)
