@@ -19,4 +19,4 @@
 - `AnetMarlinSd/marlin.py` отвечает за передачу Marlin, проверку файла и отправку команд запуска.
 - При запуске печати с карты принтер читает файл автономно. USB можно отключить после подтверждения запуска и проверки первого слоя.
 
-Справка: [Команда Marlin M28](https://marlinfw.org/docs/gcode/M028.html)
+[Справочник принтера Anet E12](https://github.com/smart-3d/kb/tree/main/printers/anet-e12) (приватный репозиторий smart-3d/kb) · [Команда Marlin M28](https://marlinfw.org/docs/gcode/M028.html)
